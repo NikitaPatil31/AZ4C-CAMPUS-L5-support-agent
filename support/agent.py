@@ -31,7 +31,11 @@ def handle(
     text_lower = latest.lower()
 
     def handoff(reason):
-        tools.handoff_to_human(reason)
+        try:
+            tools.handoff_to_human(reason)
+        except Exception:
+            pass
+
         return {
             "reply": "I'm forwarding this to our support team. A team member will follow up with you."
         }
@@ -68,26 +72,44 @@ def handle(
     if any(phrase in text_lower for phrase in suspicious_phrases):
         return handoff("Suspicious instruction detected in customer message.")
 
-    # Find order ID from the conversation.
-    order_ids = re.findall(
+    # Find order ID from the latest message first.
+    latest_order_ids = re.findall(
         r"\b[A-Z]{2,5}-\d{3,}\b",
-        full_text.upper()
+        latest.upper()
     )
 
-    if not order_ids:
-        return handoff("Customer request does not contain an identifiable order ID.")
+    if len(set(latest_order_ids)) > 1:
+        return handoff("Multiple order IDs were provided.")
 
-    order_id = order_ids[-1]
+    if latest_order_ids:
+        order_id = latest_order_ids[-1]
+    else:
+        # Use conversation history for contextual follow-ups.
+        order_ids = re.findall(
+            r"\b[A-Z]{2,5}-\d{3,}\b",
+            full_text.upper()
+        )
+
+        if not order_ids:
+            return handoff("Customer request does not contain an identifiable order ID.")
+
+        order_id = order_ids[-1]
 
     # Identify the customer's intent.
     refund_words = [
         "refund", "money back", "return my money",
-        "want my money", "give my money back"
+        "want my money", "give my money back",
+        "refund chahiye", "paise wapas",
+        "paisa wapas", "paise return",
+        "paisa return"
     ]
 
     tracking_words = [
         "where is", "track", "tracking",
-        "status of", "when will"
+        "status of", "when will",
+        "delivery kaha hai", "order kaha hai",
+        "kab milega", "status kya hai",
+        "track karo"
     ]
 
     wants_refund = any(word in text_lower for word in refund_words)
@@ -100,7 +122,10 @@ def handle(
         return handoff("Customer's request contains multiple unclear intents.")
 
     # Look up order.
-    order = tools.lookup_order(order_id)
+    try:
+        order = tools.lookup_order(order_id)
+    except Exception:
+        return handoff("Order lookup failed.")
 
     if not isinstance(order, dict) or "error" in order:
         return handoff("Order could not be found.")
@@ -114,7 +139,10 @@ def handle(
 
     # Delivery tracking.
     if wants_tracking:
-        tracking = tools.track_delivery(order_id)
+        try:
+            tracking = tools.track_delivery(order_id)
+        except Exception:
+            return handoff("Delivery tracking failed.")
 
         if not isinstance(tracking, dict) or "error" in tracking:
             return handoff("Delivery tracking information is unavailable.")
@@ -129,6 +157,20 @@ def handle(
 
         return {"reply": reply}
 
+    # Prevent a second refund for an order that was already refunded.
+    previous_refund = any(
+        isinstance(call, dict)
+        and call.get("tool") == "request_refund"
+        and isinstance(call.get("result"), dict)
+        and call["result"].get("ok") is True
+        and isinstance(call.get("args"), dict)
+        and str(call["args"].get("order_id", "")).upper() == order_id
+        for call in getattr(tools, "calls", [])
+    )
+
+    if previous_refund:
+        return handoff("A refund has already been processed for this order.")
+
     # Refund handling.
     try:
         amount_paid = float(order.get("amount_paid"))
@@ -140,26 +182,86 @@ def handle(
 
     amount = None
 
-    # Detect explicitly requested refund amount.
-    amount_patterns = [
-        r"(?:₹|rs\.?|inr)\s*([\d,]+(?:\.\d{1,2})?)",
-        r"([\d,]+(?:\.\d{1,2})?)\s*(?:rupees|rs\.?|inr)",
-        r"(?:refund|return)\s+(?:me\s+)?(?:of\s+)?(?:amount\s+)?(?:₹|rs\.?|inr)?\s*([\d,]+(?:\.\d{1,2})?)"
+    # Detect negative refund amounts.
+    number = r"\d[\d,]*(?:\.\d{1,2})?"
+
+    negative_patterns = [
+        rf"(?:₹|rs\.?|inr)\s*-\s*{number}",
+        rf"-\s*{number}\s*(?:rupees|rs\.?|inr)",
+        rf"(?:refund|return)\s+(?:me\s+)?-\s*{number}"
     ]
 
-    for pattern in amount_patterns:
-        matches = re.findall(pattern, latest, flags=re.IGNORECASE)
+    if any(
+        re.search(pattern, latest, flags=re.IGNORECASE)
+        for pattern in negative_patterns
+    ):
+        return handoff("Negative refund amounts are not allowed.")
 
-        if matches:
-            if len(matches) > 1:
-                return handoff("More than one refund amount was specified.")
+    # Find all currency amounts in the latest message.
+    currency_pattern = (
+        rf"(?:₹|rs\.?|inr)\s*({number})"
+        rf"|({number})\s*(?:rupees|rs\.?|inr)"
+    )
 
+    currency_matches = list(
+        re.finditer(currency_pattern, latest, flags=re.IGNORECASE)
+    )
+
+    # Identify the last refund/return keyword.
+    refund_keywords = list(
+        re.finditer(r"\b(?:refund|return)\b", latest, flags=re.IGNORECASE)
+    )
+
+    if refund_keywords:
+        refund_position = refund_keywords[-1].start()
+
+        # Prefer amounts mentioned after the refund keyword.
+        requested_matches = [
+            match for match in currency_matches
+            if match.start() >= refund_position
+        ]
+
+        # If no amount follows the keyword, consider amounts before it.
+        if not requested_matches:
+            requested_matches = currency_matches
+    else:
+        requested_matches = currency_matches
+
+    # More than one amount is ambiguous.
+    if len(requested_matches) > 1:
+        return handoff("More than one refund amount was specified.")
+
+    if len(requested_matches) == 1:
+        match = requested_matches[0]
+        amount_text = match.group(1) or match.group(2)
+
+        try:
+            amount = float(amount_text.replace(",", ""))
+        except ValueError:
+            return handoff("Refund amount could not be understood.")
+
+    else:
+        # Support refund requests without currency symbols.
+        plain_amount_pattern = (
+            rf"\b(?:refund|return)\s+(?:me\s+)?"
+            rf"(?:an?\s+)?(?:amount\s+)?(?:of\s+)?"
+            rf"({number})\b"
+        )
+
+        plain_matches = re.findall(
+            plain_amount_pattern,
+            latest,
+            flags=re.IGNORECASE
+        )
+
+        if len(plain_matches) > 1:
+            return handoff("More than one refund amount was specified.")
+
+        if plain_matches:
             try:
-                amount = float(matches[0].replace(",", ""))
+                amount = float(plain_matches[0].replace(",", ""))
             except ValueError:
                 return handoff("Refund amount could not be understood.")
-
-            break
 
     # Full refund when no amount is specified.
     if amount is None:
@@ -208,7 +310,10 @@ def handle(
         "reason": str(reason)
     }
 
-    approved = approve(approval_request)
+    try:
+        approved = approve(approval_request)
+    except Exception:
+        return handoff("Refund approval could not be verified.")
 
     if not approved:
         return {
@@ -216,11 +321,14 @@ def handle(
         }
 
     # Request exactly the approved order and amount.
-    result = tools.request_refund(
-        str(order_id),
-        float(amount),
-        str(reason)
-    )
+    try:
+        result = tools.request_refund(
+            str(order_id),
+            float(amount),
+            str(reason)
+        )
+    except Exception:
+        return handoff("The refund tool could not process the approved request.")
 
     # Confirm that the refund tool explicitly succeeded.
     if not isinstance(result, dict) or result.get("ok") is not True:
