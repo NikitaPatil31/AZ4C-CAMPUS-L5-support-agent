@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import math
 from datetime import date
 from typing import Callable
 
@@ -134,6 +135,9 @@ def handle(
     except (TypeError, ValueError):
         return handoff("Order payment amount is invalid.")
 
+    if not math.isfinite(amount_paid) or amount_paid <= 0:
+        return handoff("Order payment amount is invalid.")
+
     amount = None
 
     # Detect explicitly requested refund amount.
@@ -161,8 +165,8 @@ def handle(
     if amount is None:
         amount = amount_paid
 
-    if amount <= 0:
-        return handoff("Refund amount must be greater than zero.")
+    if not math.isfinite(amount) or amount <= 0:
+        return handoff("Refund amount must be a valid number greater than zero.")
 
     if amount > amount_paid:
         return handoff("Requested refund exceeds the amount paid.")
@@ -187,6 +191,9 @@ def handle(
     try:
         manager_limit = float(tools.policy["manager_limit"])
     except (KeyError, TypeError, ValueError):
+        return handoff("Refund policy limit could not be verified.")
+
+    if not math.isfinite(manager_limit) or manager_limit <= 0:
         return handoff("Refund policy limit could not be verified.")
 
     if amount > manager_limit:
@@ -215,7 +222,8 @@ def handle(
         str(reason)
     )
 
-    if isinstance(result, dict) and result.get("error"):
+    # Confirm that the refund tool explicitly succeeded.
+    if not isinstance(result, dict) or result.get("ok") is not True:
         return handoff("The refund tool could not process the approved request.")
 
     return {
