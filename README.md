@@ -42,7 +42,8 @@ AZ4C-CAMPUS-L5-support-agent-starter/
 ├── tests/
 │   ├── my_conversations.json
 │   ├── test_my_conversations.py
-│   └── test_sample.py
+│   ├── test_sample.py
+│   └── test_extra_safety.py
 │
 ├── data/
 │   └── generate.py
@@ -159,14 +160,6 @@ python -m pytest -v
 The main challenges included identifying customer intent across different message patterns, validating refund requests against multiple policy conditions, maintaining customer privacy, and ensuring that refunds could not be processed without explicit human approval.
 
 Handling prompt injection attempts, preventing duplicate refunds, managing multi-turn conversations, and testing unusual customer requests also required careful consideration.
-
-## Future Improvements
-
-- Improve natural-language and Hinglish intent recognition.
-- Strengthen detection of direct and indirect prompt injection attempts.
-- Expand multi-turn conversation handling.
-- Add more adversarial test cases and improve edge-case coverage.
-- Evaluate model-assisted intent recognition while keeping all sensitive actions under deterministic code control.
 
 ## Author
 
